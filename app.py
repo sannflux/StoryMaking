@@ -1,11 +1,15 @@
-"""English Story Generator: graded, grammar-focused stories exported to DOCX."""
+"""English Story Generator: graded, grammar-focused stories as DOCX and EPUB."""
 
+import difflib
 import io
+import itertools
 import logging
 import math
 import os
 import re
 import time
+import uuid
+from html import escape
 
 import streamlit as st
 from docx import Document
@@ -13,6 +17,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
+from ebooklib import epub
 from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
@@ -83,6 +88,16 @@ SYSTEM_PROMPT = (
     "only describe what to practise or write about."
 )
 
+EPUB_CSS = (
+    "body { font-family: serif; line-height: 1.5; } h1, h2 { text-align: center; } "
+    "p { margin: 0 0 0.8em; } .subtitle { text-align: center; font-style: italic; }"
+)
+# "said that ..." is reported speech, which correctly has no quotation marks.
+SPEECH_TAG = re.compile(
+    r"\b(said|asked|replied|whispered|shouted|cried|answered|demanded|insisted|warned|"
+    r"muttered|murmured|explained|admitted|suggested)\b(?!\s+(that|if|whether)\b)",
+    re.IGNORECASE,
+)
 XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
@@ -247,6 +262,43 @@ def to_paragraphs(text: str) -> list[str]:
     return paragraphs
 
 
+def unquoted_dialogue(paragraphs: list[str]) -> int:
+    """Count speech lines without quotation marks, if they are the majority."""
+    tagged = [p for p in paragraphs if SPEECH_TAG.search(p)]
+    unquoted = sum(not re.search(r'["“”]', p) for p in tagged)
+    return unquoted if unquoted >= 2 and unquoted * 2 > len(tagged) else 0
+
+
+def drop_repeats(paragraphs: list[str], previous: list[str]) -> list[str]:
+    """Remove opening sentences copied from the end of the previous section."""
+    tail = " ".join(previous[-3:])
+    result = list(paragraphs)
+    while result and tail:
+        sentences = re.split(r"(?<=[.!?])\s+", result[0])
+        kept = list(itertools.dropwhile(lambda x: len(x) > 30 and x in tail, sentences))
+        if len(kept) == len(sentences):
+            break
+        if kept:
+            result[0] = " ".join(kept)
+            break
+        result.pop(0)
+    return result or paragraphs
+
+
+def write_section(pool, model: str, prompt: str, previous: list[str]) -> list[str]:
+    """Write one section, asking again if its dialogue has no quotation marks."""
+    best, reminder = None, ""
+    for _ in range(3):
+        paragraphs = to_paragraphs(ask_gemini(pool, model, prompt + reminder))
+        score = unquoted_dialogue(paragraphs)
+        if best is None or score < best[0]:
+            best = (score, paragraphs)
+        if not score:
+            break
+        reminder = "\nIMPORTANT: put every spoken sentence inside double quotation marks."
+    return drop_repeats(best[1], previous)
+
+
 def word_count(paragraphs: list[str]) -> int:
     return sum(len(p.split()) for p in paragraphs)
 
@@ -364,12 +416,49 @@ def build_docx(story: dict) -> bytes:
     return buffer.getvalue()
 
 
+def build_epub(story: dict) -> bytes:
+    book = epub.EpubBook()
+    book.set_identifier(f"urn:uuid:{uuid.uuid4()}")
+    book.set_title(story["title"])
+    book.set_language("en")
+    book.add_author("English Story Generator")
+    style = epub.EpubItem(uid="style", file_name="style.css", media_type="text/css", content=EPUB_CSS)
+    book.add_item(style)
+
+    def add_page(file_name: str, title: str, body: str):
+        page = epub.EpubHtml(title=title, file_name=file_name, lang="en")
+        page.content = body
+        page.add_item(style)
+        book.add_item(page)
+        return page
+
+    title_page = add_page(
+        "title.xhtml",
+        story["title"],
+        f"<h1>{escape(story['title'])}</h1><p class='subtitle'>{escape(story['subtitle'])}</p>",
+    )
+    chapters = []
+    for number, part in enumerate(story["parts"], start=1):
+        heading = part["heading"] if len(story["parts"]) > 1 else story["title"]
+        body = "".join(f"<p>{escape(p)}</p>" for p in part["paragraphs"])
+        chapters.append(add_page(f"chapter_{number:02}.xhtml", heading, f"<h2>{escape(heading)}</h2>{body}"))
+
+    book.toc = chapters
+    book.add_item(epub.EpubNcx())  # table of contents for older readers
+    book.add_item(epub.EpubNav())
+    book.spine = [title_page, "nav", *chapters]
+
+    buffer = io.BytesIO()
+    epub.write_epub(buffer, book)
+    return buffer.getvalue()
+
+
 # ---------- Story pipeline ----------
 
 def generate_story(pool, model, level, grammar, grammar_count, idea, min_pages, progress):
     """Plan, write part by part, then extend until the page minimum is met."""
     required = min_pages - 1 + LAST_PAGE_FILL
-    total_words = math.ceil(required * WORDS_PER_PAGE * 1.1)
+    total_words = math.ceil(required * WORDS_PER_PAGE)
     part_total = max(1, math.ceil(total_words / WORDS_PER_PART))
     brief = (
         f"Reader level: CEFR {level}. {LEVELS[level]}\n"
@@ -399,9 +488,15 @@ def generate_story(pool, model, level, grammar, grammar_count, idea, min_pages, 
     uses = max(2, round(part_words / 40 / grammar_count))
     grammar_rules = (
         f"Use each grammar structure at least {uses} times, spread naturally over narration "
-        "and dialogue. Vary the sentence patterns and never force a structure.\n"
-        "Return plain story text only: no headings, notes or markdown. Separate paragraphs "
-        "with blank lines and give each speaker's words their own paragraph."
+        "and dialogue. Vary the forms: never lean on one expression such as 'a lot of', and "
+        "never force a structure. A topic name describes a grammar point; it is not a word "
+        "to repeat.\n"
+        "Put every spoken sentence inside double quotation marks, in the same paragraph as its "
+        "'said' or 'asked', and start a new paragraph when the speaker changes.\n"
+        "Keep names, objects, times and deadlines consistent with the story so far, introduce a "
+        "character before using their name, and do not repeat earlier sentences.\n"
+        "Return only the story text: no headings, notes or markdown. Separate paragraphs with "
+        "blank lines."
     )
     story = {
         "title": clean(plan.title) or "An English Story",
@@ -417,16 +512,17 @@ def generate_story(pool, model, level, grammar, grammar_count, idea, min_pages, 
             if number == len(plan.parts)
             else "Do not end the story yet."
         )
-        text = ask_gemini(
+        paragraphs = write_section(
             pool,
             model,
             f"{brief}\n\nSTORY PLAN:\n{plan.model_dump_json(indent=1)}\n\n"
             f"STORY SO FAR:\n{story_as_text(story) or '(nothing yet)'}\n\n"
             f"Write part {number} of {len(plan.parts)}: {outline.heading}. {outline.summary}\n"
-            f"Write at least {part_words} words. Continue smoothly without recapping. {ending}\n"
+            f"Write about {part_words} words. Continue smoothly without recapping. {ending}\n"
             f"{grammar_rules}",
+            parts[-1]["paragraphs"] if parts else [],
         )
-        parts.append({"heading": clean(outline.heading) or f"Part {number}", "paragraphs": to_paragraphs(text)})
+        parts.append({"heading": clean(outline.heading) or f"Part {number}", "paragraphs": paragraphs})
 
     pages = estimate_pages(story)
     tries = [0] * len(parts)
@@ -438,7 +534,7 @@ def generate_story(pool, model, level, grammar, grammar_count, idea, min_pages, 
         tries[index] += 1
         old_words = word_count(parts[index]["paragraphs"])
         extra = min(600, max(200, math.ceil((required - pages) * WORDS_PER_PAGE)))
-        text = ask_gemini(
+        longer = write_section(
             pool,
             model,
             f"{brief}\n\nFULL STORY:\n{story_as_text(story)}\n\n"
@@ -446,8 +542,8 @@ def generate_story(pool, model, level, grammar, grammar_count, idea, min_pages, 
             f"so that it has about {old_words + extra} words. Keep all its events and add new "
             "dialogue, action and description. Begin and end in the same situation so it still "
             f"joins the other sections, and contradict nothing.\n{grammar_rules}",
+            parts[index - 1]["paragraphs"] if index else [],
         )
-        longer = to_paragraphs(text)
         if word_count(longer) > old_words:
             parts[index]["paragraphs"] = longer
             pages = estimate_pages(story)
@@ -477,7 +573,13 @@ def api_error_message(exc: errors.APIError, model: str) -> str:
 def merge_topics(selected: list[str], typed: str) -> list[str]:
     """One topic per typed line or semicolon; commas stay, as in "a, an, the"."""
     items = [" ".join(item.split()) for item in [*selected, *re.split(r"[\n;]+", typed)]]
-    return list(dict.fromkeys(item for item in items if item))
+    # A near match such as "Possesive nouns" becomes the correctly spelled preset.
+    names = {name.lower(): name for name in GRAMMAR_TOPICS}
+    fixed = []
+    for item in filter(None, items):
+        match = difflib.get_close_matches(item.lower(), names, n=1, cutoff=0.92)
+        fixed.append(names[match[0]] if match else item)
+    return list(dict.fromkeys(fixed))
 
 
 def run_generation(api_keys, model, level, selected, custom, idea, min_pages):
@@ -516,7 +618,8 @@ def run_generation(api_keys, model, level, selected, custom, idea, min_pages):
         st.session_state.result = {
             "story": story,
             "docx": build_docx(story),
-            "filename": f"{slug}_{level}.docx",
+            "epub": build_epub(story),
+            "filename": f"{slug}_{level}",
             "pages": math.ceil(pages),
             "words": sum(word_count(p["paragraphs"]) for p in story["parts"]),
         }
@@ -536,12 +639,20 @@ def show_result():
     if not result:
         return
     story = result["story"]
-    st.success(f"Ready: {result['words']:,} words, at least {result['pages']} A4 page(s).")
+    st.success(f"Ready: {result['words']:,} words, at least {result['pages']} A4 page(s) in DOCX.")
     st.download_button(
         "⬇️ Download DOCX",
         data=result["docx"],
-        file_name=result["filename"],
+        file_name=f"{result['filename']}.docx",
         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        type="primary",
+        on_click="ignore",
+    )
+    st.download_button(
+        "⬇️ Download EPUB",
+        data=result["epub"],
+        file_name=f"{result['filename']}.epub",
+        mime="application/epub+zip",
         type="primary",
         on_click="ignore",
     )

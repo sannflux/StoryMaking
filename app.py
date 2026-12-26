@@ -50,6 +50,11 @@ LEVELS = {
 
 # Grammar topic: the level at which it is usually introduced.
 GRAMMAR_TOPICS = {
+    "A, an, the": "A1",
+    "The or without the (zero article)": "A2",
+    "Countable and uncountable nouns": "A1",
+    "Quantifiers": "A2",
+    "Possessive nouns": "A1",
     "Present simple": "A1",
     "Present continuous": "A1",
     "Past simple": "A1",
@@ -469,9 +474,15 @@ def api_error_message(exc: errors.APIError, model: str) -> str:
     return f"Gemini API error {exc.code}: {exc.message}\n\n{hint}"
 
 
-def run_generation(api_keys, model, level, topics, custom, idea, min_pages):
-    custom = " ".join(custom.split())
-    if not topics and not custom:
+def merge_topics(selected: list[str], typed: str) -> list[str]:
+    """One topic per typed line or semicolon; commas stay, as in "a, an, the"."""
+    items = [" ".join(item.split()) for item in [*selected, *re.split(r"[\n;]+", typed)]]
+    return list(dict.fromkeys(item for item in items if item))
+
+
+def run_generation(api_keys, model, level, selected, custom, idea, min_pages):
+    topics = merge_topics(selected, custom)
+    if not topics:
         st.warning("Choose at least one grammar topic or type your own.")
         return
     if not api_keys:
@@ -479,11 +490,15 @@ def run_generation(api_keys, model, level, topics, custom, idea, min_pages):
         return
 
     order = list(LEVELS)
-    harder = [t for t in topics if order.index(GRAMMAR_TOPICS[t]) > order.index(level)]
+    # Topics the user typed have no preset level, so they are not compared.
+    harder = [
+        t for t in topics
+        if t in GRAMMAR_TOPICS and order.index(GRAMMAR_TOPICS[t]) > order.index(level)
+    ]
     if harder:
         st.info(f"Usually taught above {level}: {', '.join(harder)}. They will still be included.")
 
-    grammar = "; ".join(topics + ([custom] if custom else []))
+    grammar = "; ".join(topics)
     bar = st.progress(0.0, text="Starting…")
     try:
         def show_wait(seconds):
@@ -491,7 +506,7 @@ def run_generation(api_keys, model, level, topics, custom, idea, min_pages):
 
         with KeyPool(api_keys, on_wait=show_wait) as pool:
             story, pages = generate_story(
-                pool, model, level, grammar, len(topics) + bool(custom), idea.strip(), min_pages,
+                pool, model, level, grammar, len(topics), idea.strip(), min_pages,
                 lambda value, text: bar.progress(value, text=text),
             )
         if pool.rejected:
@@ -549,10 +564,15 @@ def main():
 
     with st.form("story_form"):
         level = st.selectbox("English level", list(LEVELS), index=2)
-        topics = st.multiselect("Grammar topics to emphasize", list(GRAMMAR_TOPICS))
+        topics = st.multiselect(
+            "Grammar topics to emphasize",
+            list(GRAMMAR_TOPICS),
+            accept_new_options=True,
+            placeholder="Choose, or type your own and press Enter",
+        )
         custom = st.text_area(
-            "Custom grammar topics or structures",
-            placeholder="e.g. used to / would for past habits; I wish + past perfect",
+            "Custom grammar topics or structures (one per line)",
+            placeholder="Used to and would for past habits\nI wish + past perfect",
             max_chars=600,
         )
         idea = st.text_input("Story idea (optional)", max_chars=300, placeholder="e.g. a mystery on a night train")
